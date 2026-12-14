@@ -1,4 +1,4 @@
-name: Biblioteca - Integracao Continua
+name: Biblioteca - CI/CD
 
 on:
   push:
@@ -15,7 +15,6 @@ jobs:
     name: ${{ matrix.modulo }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-
     strategy:
       fail-fast: false
       matrix:
@@ -23,13 +22,11 @@ jobs:
           - authorization-server
           - biblioteca-api
           - biblioteca-web
-
     steps:
       - name: Baixar codigo
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-
       - name: Configurar Java 21
         uses: actions/setup-java@v6
         with:
@@ -37,11 +34,50 @@ jobs:
           java-version: '21'
           cache: maven
           cache-dependency-path: ${{ matrix.modulo }}/pom.xml
-
       - name: Verificar Java e Maven
         run: |
           java -version
           mvn -version
-
       - name: Compilar e executar testes
         run: mvn --batch-mode --no-transfer-progress -f "${{ matrix.modulo }}/pom.xml" clean verify
+
+  publicar-imagens:
+    name: Publicar imagens no GHCR
+    needs: build-e-testes
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Construir as tres imagens
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for modulo in authorization-server biblioteca-api biblioteca-web; do
+            image="$prefix/$modulo:sha-$GITHUB_SHA"
+            docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$image" "$modulo"
+          done
+      - name: Autenticar e publicar imagens versionadas
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for modulo in authorization-server biblioteca-api biblioteca-web; do
+            image="$prefix/$modulo:sha-$GITHUB_SHA"
+            docker push "$image"
+            docker manifest inspect "$image" >/dev/null
+            printf 'Imagem publicada e manifest verificado: %s\n' "$image"
+          done
